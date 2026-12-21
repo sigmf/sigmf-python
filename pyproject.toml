@@ -22,6 +22,7 @@ dependencies = [
     "numpy",        # for vector math
     "jsonschema",   # for spec validation
     "defusedxml",   # for safe XML parsing (XXE protection)
+    "packaging",    # for version parsing
 ]
     [project.urls]
     repository = "https://github.com/sigmf/sigmf-python"
