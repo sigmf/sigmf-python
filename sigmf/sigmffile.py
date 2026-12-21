@@ -386,15 +386,7 @@ class SigMFFile(SigMFMetafile):
 
         # handle complex data type conversion if _return_type is set (no autoscaling was applied)
         if self._return_type is not None:
-            if self._memmap.ndim == 2:
-                # num_channels == 1
-                ray = mem[:, 0].astype(self._return_type) + 1.0j * mem[:, 1].astype(self._return_type)
-            elif self._memmap.ndim == 3:
-                # num_channels > 1
-                ray = mem[:, :, 0].astype(self._return_type) + 1.0j * mem[:, :, 1].astype(self._return_type)
-            else:
-                raise ValueError("unhandled ndim in SigMFFile.__getitem__(); this shouldn't happen")
-            return ray[0] if isinstance(sli, int) else ray  # return element instead of 1-element array
+            return mem[..., 0].astype(self._return_type) + 1.0j * mem[..., 1].astype(self._return_type)
 
         # return raw data (no autoscaling, no complex conversion needed)
         return mem

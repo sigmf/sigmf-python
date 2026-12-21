@@ -175,6 +175,19 @@ class TestCaptures(unittest.TestCase):
         self.assertTrue(np.array_equal(meta[0], channelized[0]))
         self.assertTrue(np.array_equal(meta[1, :], channelized[1]))
 
+    def test_index_unscaled_complex_samples(self) -> None:
+        """indexing unscaled complex samples (odd config but valid)"""
+        for num_channels in (1, 2, 7):
+            with self.subTest(num_channels=num_channels):
+                metadata = {
+                    SigMFFile.GLOBAL_KEY: {sigmf.DATATYPE_KEY: "ci8", sigmf.NUM_CHANNELS_KEY: num_channels},
+                }
+                # Two samples per channel, each with an I and a Q byte.
+                recording = self.prepare(list(range(4 * num_channels)), metadata, np.int8, autoscale=False)
+                expected = recording.read_samples()
+                self.assertTrue(np.array_equal(recording[0], expected[0]))
+                self.assertTrue(np.array_equal(recording[:], expected))
+
     def test_capture_byte_boundaries(self) -> None:
         """capture byte boundaries from pairs & archives"""
         # get a meta pair and archive
