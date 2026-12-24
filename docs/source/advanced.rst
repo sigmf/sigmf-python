@@ -271,3 +271,20 @@ The SigMF Collection and its associated Recordings can now be loaded like this:
     # or load individual recordings by name
     ci16_sigmffile = collection.get_SigMFFile(stream_name="example_ci16")
     cf32_sigmffile = collection.get_SigMFFile(stream_name="example_cf32")
+
+A whole Collection, including every Recording it references, can also be
+packaged into a single SigMF Archive. The archive contains the
+``.sigmf-collection`` file in its top-level directory together with the
+metadata and dataset files of each stream, and the same compressed
+extensions as single-Recording archives are supported:
+
+.. code-block:: python
+
+    # write collection + both recordings to one archive file
+    collection.archive("example_zeros.sigmf")
+    # or equivalently, by extension:
+    collection.tofile("example_zeros.sigmf.gz")
+
+    # loading the archive returns the collection again
+    collection = sigmf.fromfile("example_zeros.sigmf")
+    ci16_sigmffile = collection.get_SigMFFile(stream_name="example_ci16")

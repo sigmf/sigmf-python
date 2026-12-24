@@ -17,7 +17,7 @@ from pathlib import Path
 import jsonschema
 import numpy as np
 
-from sigmf import DATATYPE_KEY, SigMFFile, error, fromfile
+from sigmf import DATATYPE_KEY, SigMFCollection, SigMFFile, error, fromfile
 from sigmf.archivereader import SigMFArchiveReader
 
 from .conftest import TEST_FLOAT32_DATA, TEST_METADATA
@@ -343,3 +343,125 @@ class TestCompressedArchive(unittest.TestCase):
         # verify data roundtrips correctly
         loopback = fromfile(path)
         np.testing.assert_array_equal(TEST_FLOAT32_DATA, loopback[:])
+
+
+class TestCollectionArchive(unittest.TestCase):
+    """Tests for archiving a SigMFCollection with multiple Recordings"""
+
+    def setUp(self):
+        """Create two Recordings with distinct data and a collection of them"""
+        self.temp_dir = Path(tempfile.mkdtemp())
+        self.data = {
+            "channel-0": TEST_FLOAT32_DATA,
+            "channel-1": TEST_FLOAT32_DATA + 100,
+        }
+        for name, samples in self.data.items():
+            samples.tofile(self.temp_dir / f"{name}.sigmf-data")
+            metadata = json.loads(json.dumps(TEST_METADATA))
+            del metadata["global"]["core:sha512"]  # recomputed for each dataset
+            meta = SigMFFile(metadata, data_file=self.temp_dir / f"{name}.sigmf-data")
+            meta.tofile(self.temp_dir / f"{name}.sigmf-meta", overwrite=True)
+        self.collection = SigMFCollection(
+            metafiles=[f"{name}.sigmf-meta" for name in self.data],
+            base_path=str(self.temp_dir),
+        )
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir)
+
+    def assert_collection_roundtrip(self, archive_path):
+        """fromfile() on a collection archive returns every Recording intact"""
+        loopback = fromfile(archive_path)
+        self.assertIsInstance(loopback, SigMFCollection)
+        self.assertEqual(len(loopback), 2)
+        self.assertEqual(loopback.get_stream_names(), list(self.data))
+        for index, (name, samples) in enumerate(self.data.items()):
+            by_index = loopback.get_SigMFFile(stream_index=index)
+            by_name = loopback.get_SigMFFile(stream_name=name)
+            np.testing.assert_array_equal(samples, by_index.read_samples())
+            np.testing.assert_array_equal(samples, by_name[:])
+        return loopback
+
+    def test_collection_archive_roundtrip(self):
+        """archive() stores the collection and both Recordings in one file"""
+        archive_path = self.temp_dir / "collection.sigmf"
+        self.assertEqual(self.collection.archive(name=archive_path), archive_path)
+        with tarfile.open(archive_path, mode="r") as tar:
+            self.assertEqual(
+                sorted(tar.getnames()),
+                [
+                    "channel-0.sigmf-data",
+                    "channel-0.sigmf-meta",
+                    "channel-1.sigmf-data",
+                    "channel-1.sigmf-meta",
+                    "collection.sigmf-collection",
+                ],
+            )
+        self.assert_collection_roundtrip(archive_path)
+
+    def test_collection_archive_compressed_roundtrip(self):
+        """compressed collection archives roundtrip in every format"""
+        for ext in ["sigmf.gz", "sigmf.xz", "sigmf.zip"]:
+            archive_path = self.temp_dir / f"collection.{ext}"
+            self.collection.archive(name=archive_path, overwrite=True)
+            self.assert_collection_roundtrip(archive_path)
+
+    def test_collection_tofile_archive_extensions(self):
+        """tofile() creates an archive for archive extensions, a file otherwise"""
+        archive_path = self.temp_dir / "via-tofile.sigmf"
+        self.collection.tofile(archive_path, overwrite=True)
+        self.assert_collection_roundtrip(archive_path)
+
+        compressed_path = self.temp_dir / "via-tofile.sigmf.gz"
+        self.collection.tofile(compressed_path, overwrite=True)
+        self.assert_collection_roundtrip(compressed_path)
+
+        collection_path = self.temp_dir / "plain.sigmf-collection"
+        self.collection.tofile(collection_path, overwrite=True)
+        self.assertTrue(collection_path.exists())
+        self.assertIsInstance(fromfile(collection_path), SigMFCollection)
+
+    def test_collection_archive_fileobj(self):
+        """archive() can write a collection archive to a file object"""
+        archive_path = self.temp_dir / "buffered.sigmf"
+        with open(archive_path, "wb") as handle:
+            self.collection.archive(name="buffered", fileobj=handle)
+            self.assertFalse(handle.closed)
+        self.assert_collection_roundtrip(archive_path)
+
+    def test_collection_archive_overwrite_protection(self):
+        """archive() refuses to overwrite an existing archive by default"""
+        archive_path = self.temp_dir / "collection.sigmf"
+        self.collection.archive(name=archive_path)
+        with self.assertRaises(error.SigMFFileExistsError):
+            self.collection.archive(name=archive_path)
+
+    def test_empty_collection_archive_raises(self):
+        """archiving a collection without streams raises an error"""
+        with self.assertRaises(error.SigMFFileError):
+            SigMFCollection().archive(name=self.temp_dir / "empty.sigmf")
+
+    def test_missing_dataset_archive_raises(self):
+        """archiving fails when a stream dataset is missing"""
+        (self.temp_dir / "channel-1.sigmf-data").unlink()
+        with self.assertRaises(error.SigMFFileError):
+            self.collection.archive(name=self.temp_dir / "broken.sigmf")
+
+    def test_stream_hash_mismatch_archive_raises(self):
+        """archiving fails when a metadata file changed after collection creation"""
+        meta_path = self.temp_dir / "channel-0.sigmf-meta"
+        metadata = json.loads(meta_path.read_text())
+        metadata["global"]["core:description"] = "changed after the fact"
+        meta_path.write_text(json.dumps(metadata))
+        with self.assertRaises(error.SigMFFileError):
+            self.collection.archive(name=self.temp_dir / "stale.sigmf")
+
+    def test_multiple_recordings_without_collection_rejected(self):
+        """reading a multi-Recording archive without a collection is an error"""
+        archive_path = self.temp_dir / "orphans.sigmf"
+        with tarfile.open(archive_path, mode="w") as tar:
+            for name in self.data:
+                tar.add(self.temp_dir / f"{name}.sigmf-meta", arcname=f"{name}.sigmf-meta")
+                tar.add(self.temp_dir / f"{name}.sigmf-data", arcname=f"{name}.sigmf-data")
+        with self.assertRaises(error.SigMFFileError):
+            fromfile(archive_path)

@@ -82,40 +82,23 @@
         },
         "core:streams": {
           "default": [],
-          "description": "An ordered array of SigMF Recording Tuples, indicating multiple recorded streams of data (e.g., channels from a phased array).",
+          "description": "An ordered array of SigMF Recording Objects, indicating multiple recorded streams of data (e.g., channels from a phased array). Each Object MUST contain a `name` field with the base-name of a SigMF Recording and a `hash` field with the SHA512 hash of its metadata file.",
           "type": "array",
-          "additionalItems": true,
           "items": {
-            "anyOf": [
-              {
-                "default": [],
-                "examples": [["example-channel-0-basename", "hash"]],
-                "type": "array",
-                "additionalItems": true,
-                "items": {
-                  "anyOf": [
-                    {
-                      "default": "",
-                      "type": "string"
-                    }
-                  ]
-                }
+            "type": "object",
+            "required": ["name", "hash"],
+            "properties": {
+              "name": {
+                "examples": ["example-channel-0-basename"],
+                "type": "string"
               },
-              {
-                "default": [],
-                "examples": [["example-channel-1-basename", "hash"]],
-                "type": "array",
-                "additionalItems": true,
-                "items": {
-                  "anyOf": [
-                    {
-                      "default": "",
-                      "type": "string"
-                    }
-                  ]
-                }
+              "hash": {
+                "examples": ["b4071db26f5c7b0c70f5066eb9bc3a8b506df0f5af09991ba481f63f97f7f48e9396584bc1c296650cd3d47bc4ad2c5b72d2561078fb6eb16151d2898c9f84c4"],
+                "pattern": "^[0-9a-fA-F]{128}$",
+                "type": "string"
               }
-            ]
+            },
+            "additionalProperties": true
           }
         }
       },
