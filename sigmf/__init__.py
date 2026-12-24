@@ -19,7 +19,7 @@ from . import (
     utils,
     validate,
 )
-from .archive import SigMFArchive
+from .archive import SigMFArchive, SigMFCollectionArchive
 from .archivereader import SigMFArchiveReader
 from .keys import *  # noqa: F401, F403
 from .sigmffile import SigMFCollection, SigMFFile, fromarchive, fromarray, fromfile

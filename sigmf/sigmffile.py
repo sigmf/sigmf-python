@@ -19,6 +19,7 @@ import numpy as np
 from . import __specification__, hashing, keys, schema, validate
 from .archive import (
     SigMFArchive,
+    SigMFCollectionArchive,
     _detect_compression,
 )
 from .error import (
@@ -1098,6 +1099,9 @@ class SigMFCollection(SigMFMetafile):
         """
         super().__init__()
         self.skip_checksums = skip_checksums
+        # SigMFFile objects loaded from an archive, keyed by stream name;
+        # populated by SigMFArchiveReader for collection archives
+        self._archive_streams = {}
 
         if base_path is None:
             self.base_path = Path("")
@@ -1200,19 +1204,66 @@ class SigMFCollection(SigMFMetafile):
         """
         return self._metadata[self.COLLECTION_KEY].get(key, default)
 
-    def tofile(self, file_path, pretty: bool = True, overwrite: bool = False) -> None:
+    def validate(self) -> None:
         """
-        Write metadata file
+        Check collection metadata against the collection schema.
+
+        Raises
+        ------
+        jsonschema.exceptions.ValidationError
+            If the collection metadata is invalid.
+        """
+        import jsonschema
+
+        jsonschema.validators.validate(
+            instance=self._metadata,
+            schema=schema.get_schema(schema_file=schema.SCHEMA_COLLECTION),
+        )
+
+    def archive(self, name=None, fileobj=None, compression=None, overwrite=False):
+        """Dump this collection and all of its Recordings to a SigMF archive.
+
+        `name`, `fileobj`, `compression` and `overwrite` are passed to
+        `SigMFCollectionArchive` and are defined there. The archive contains
+        the `.sigmf-collection` file in its top-level directory together
+        with the metadata and dataset files of every stream.
+
+        Returns
+        -------
+        Path
+            Path of the archive file that was created.
+        """
+        archive = SigMFCollectionArchive(self, name, fileobj, compression=compression, overwrite=overwrite)
+        return archive.path
+
+    def tofile(self, file_path, pretty: bool = True, overwrite: bool = False, compression=None) -> None:
+        """
+        Write collection file, or a SigMF archive containing the whole collection.
+
+        The file extension determines the output format:
+        - No extension or `.sigmf-collection` → `.sigmf-collection` file only
+        - `.sigmf` → uncompressed archive with all Recordings
+        - `.sigmf.gz`, `.sigmf.xz`, `.sigmf.zip` → compressed archive
 
         Parameters
         ----------
         file_path : string
-            Location to save.
+            Location to save. Extension determines output format.
         pretty : bool, default True
             When True will write more human-readable output, otherwise will be flat JSON.
+            Only applies to the plain collection file; archives are always pretty.
         overwrite : bool, default False
-            If False, raise exception if collection file already exists.
+            If False, raise exception if output file already exists.
+        compression : str, optional
+            Compression type: "gz", "xz", "zip", or None. If specified, an
+            archive is created and the compression must match the file
+            extension if the extension implies a compression type.
         """
+        path = Path(file_path)
+        if compression is not None or path.name.lower().endswith(tuple(keys.SIGMF_ARCHIVE_EXTS)):
+            self.archive(file_path, compression=compression, overwrite=overwrite)
+            return
+
         filenames = get_sigmf_filenames(file_path)
 
         # check if collection file exists
@@ -1233,6 +1284,8 @@ class SigMFCollection(SigMFMetafile):
         if stream_index is not None and stream_index < len(self):
             stream_name = self.get_stream_names()[stream_index]
         if stream_name is not None:
+            if stream_name in self._archive_streams:
+                return self._archive_streams[stream_name]
             metafile = get_sigmf_filenames(stream_name)["meta_fn"]
             metafile_path = self.base_path / metafile
             return fromfile(metafile_path, skip_checksum=self.skip_checksums)
@@ -1399,7 +1452,11 @@ def fromarray(data):
 
 
 def fromarchive(archive_path, dir=None, skip_checksum=False, autoscale=True):
-    """Extract an archive and return a SigMFFile.
+    """Extract an archive and return a SigMFFile, or a SigMFCollection.
+
+    Archives containing a `.sigmf-collection` file return a
+    `SigMFCollection` whose streams can be loaded with
+    `SigMFCollection.get_SigMFFile`.
 
     The `dir` parameter is no longer used as this function has been changed to
     access SigMF archives without extracting them.
@@ -1417,12 +1474,13 @@ def fromarchive(archive_path, dir=None, skip_checksum=False, autoscale=True):
 
     Returns
     -------
-    SigMFFile
+    SigMFFile | SigMFCollection
         Instance created from archive.
     """
     from .archivereader import SigMFArchiveReader
 
-    return SigMFArchiveReader(archive_path, skip_checksum=skip_checksum, autoscale=autoscale).sigmffile
+    reader = SigMFArchiveReader(archive_path, skip_checksum=skip_checksum, autoscale=autoscale)
+    return reader.collection if reader.collection is not None else reader.sigmffile
 
 
 def fromfile(filename, skip_checksum=False, autoscale=True):
