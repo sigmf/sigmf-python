@@ -247,6 +247,7 @@ class SigMFArchiveReader:
 
         # memmap directly into the tar file at the data offset
         offset, size_bytes = self._ncd_byte_bounds(data_size_bytes)
+        self.sigmffile._container_offset = data_offset
         self.sigmffile.set_data_file(
             data_file=path,
             skip_checksum=True,
