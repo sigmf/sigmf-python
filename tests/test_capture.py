@@ -6,6 +6,7 @@
 
 """Tests for edge-case datasets: header/trailing bytes, multiple captures, multiple channels."""
 
+import io
 import json
 import shutil
 import tempfile
@@ -96,6 +97,18 @@ class TestCaptures(unittest.TestCase):
             json.dump(meta, handle)
         meta = sigmf.fromfile(self.temp_path_meta, skip_checksum=True, autoscale=autoscale)
         return meta
+
+    def test_split_recording_capture_offsets(self) -> None:
+        meta = SigMFFile(global_info={sigmf.DATATYPE_KEY: "ri16_le", sigmf.OFFSET_KEY: 4})
+        meta.add_capture(4)
+        meta.add_capture(6)
+        samples = np.array([8192, -8192, 16384, -16384], dtype="<i2")
+        meta.set_data_file(data_buffer=io.BytesIO(samples.tobytes()), skip_checksum=True)
+
+        self.assertEqual(meta.get_capture_byte_boundaries(0), (0, 4))
+        self.assertEqual(meta.get_capture_byte_boundaries(1), (4, 8))
+        np.testing.assert_array_equal(meta.read_samples_in_capture(0), [0.25, -0.25])
+        np.testing.assert_array_equal(meta.read_samples_in_capture(1), [0.5, -0.5])
 
     def test_compliant_two_capture_recording(self) -> None:
         """compliant two-capture recording"""
