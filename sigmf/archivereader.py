@@ -246,12 +246,12 @@ class SigMFArchiveReader:
             self.sigmffile.set_global_field(keys.SHA512_KEY, data_hash)
 
         # memmap directly into the tar file at the data offset
-        offset, size_bytes = self._ncd_byte_bounds(data_size_bytes)
-        self.sigmffile._container_offset = data_offset
+        header_bytes, size_bytes = self._ncd_byte_bounds(data_size_bytes)
         self.sigmffile.set_data_file(
             data_file=path,
             skip_checksum=True,
-            offset=data_offset + offset,
+            offset=data_offset + header_bytes,
+            skipped_header_bytes=header_bytes,
             size_bytes=size_bytes,
             map_readonly=map_readonly,
         )

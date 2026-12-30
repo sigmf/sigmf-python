@@ -190,6 +190,18 @@ class TestHeaderFooter(unittest.TestCase):
                     np.testing.assert_array_equal(self.samples[:split], meta.read_samples_in_capture(0))
                     np.testing.assert_array_equal(self.samples[split:], meta.read_samples_in_capture(1))
 
+    def test_reassign_archived_ncd(self) -> None:
+        """Switching back to the original dataset must not skip its header twice."""
+        ncd = self._make_ncd(header_bytes=44, trailing_bytes=8)
+        archive_path = self.temp_dir / "ncd.sigmf"
+        ncd.tofile(archive_path)
+        recording = fromfile(archive_path)
+        np.testing.assert_array_equal(recording.read_samples_in_capture(0), self.samples)
+
+        recording.set_data_file(ncd.data_file, offset=44)
+        self.assertEqual(recording.get_capture_byte_boundaries(0), (44, 44 + self.samples.nbytes))
+        np.testing.assert_array_equal(recording.read_samples_in_capture(0), self.samples)
+
     def test_oversized_trailing_bytes(self) -> None:
         """metadata that skips more bytes than the dataset holds must raise"""
         ncd_path = self.temp_dir / "dat.bin"
