@@ -465,3 +465,72 @@ class TestCollectionArchive(unittest.TestCase):
                 tar.add(self.temp_dir / f"{name}.sigmf-data", arcname=f"{name}.sigmf-data")
         with self.assertRaises(error.SigMFFileError):
             fromfile(archive_path)
+
+    def test_collection_archive_no_temp_dir(self):
+        """archive() writes collection members directly without a temporary directory"""
+        from unittest import mock
+
+        for ext in ["sigmf", "sigmf.zip"]:
+            archive_path = self.temp_dir / f"direct.{ext}"
+            with mock.patch("sigmf.archive.tempfile.mkdtemp") as mock_mkdtemp, mock.patch(
+                "sigmf.archive.shutil.copy"
+            ) as mock_copy:
+                self.collection.archive(name=archive_path, overwrite=True)
+                mock_mkdtemp.assert_not_called()
+                mock_copy.assert_not_called()
+            self.assert_collection_roundtrip(archive_path)
+
+    def test_uncompressed_collection_archive_uses_memmap(self):
+        """uncompressed collection archives use memmap for each Recording"""
+        archive_path = self.temp_dir / "memmap.sigmf"
+        self.collection.archive(name=archive_path)
+        reader = SigMFArchiveReader(archive_path)
+        self.assertEqual(len(reader.sigmffiles), 2)
+        for sigmffile, expected in zip(reader.sigmffiles, self.data.values()):
+            self.assertIsInstance(sigmffile._memmap, np.memmap)
+            np.testing.assert_array_equal(expected, sigmffile[:])
+
+    def test_collection_archive_reader_sequence_protocol(self):
+        """__len__, __iter__, and __getitem__ operate on SigMFFile list for collections"""
+        archive_path = self.temp_dir / "collection.sigmf"
+        self.collection.archive(name=archive_path)
+        reader = SigMFArchiveReader(archive_path)
+
+        self.assertEqual(len(reader), 2)
+        items = list(reader)
+        self.assertEqual(len(items), 2)
+        for idx, (expected_name, expected_samples) in enumerate(self.data.items()):
+            self.assertIsInstance(reader[idx], SigMFFile)
+            self.assertIs(reader[idx], items[idx])
+            self.assertIs(reader[idx], reader.collection.get_SigMFFile(stream_name=expected_name))
+            np.testing.assert_array_equal(expected_samples, reader[idx][:])
+        self.assertEqual(reader[:], items)
+
+        # single recording archive keeps sample-level behavior
+        single_archive = self.temp_dir / "single.sigmf"
+        self.collection.get_SigMFFile(stream_index=0).archive(name=single_archive)
+        single_reader = SigMFArchiveReader(single_archive)
+        expected_single = self.data["channel-0"]
+        self.assertEqual(len(single_reader), len(expected_single))
+        np.testing.assert_array_equal(expected_single, np.concatenate(list(single_reader)))
+        np.testing.assert_array_equal(expected_single[2:6], single_reader[2:6])
+
+    def test_collection_rearchive_without_original_files(self):
+        """a collection loaded from an archive can be re-archived after originals are deleted"""
+        source_archive = self.temp_dir / "example.sigmf"
+        self.collection.archive(name=source_archive)
+        for name in self.data:
+            (self.temp_dir / f"{name}.sigmf-meta").unlink()
+            (self.temp_dir / f"{name}.sigmf-data").unlink()
+
+        loaded = fromfile(source_archive)
+        for ext in ["sigmf.gz", "sigmf.xz", "sigmf.zip", "sigmf"]:
+            target = self.temp_dir / f"rearchived.{ext}"
+            loaded.archive(name=target, overwrite=True)
+            self.assert_collection_roundtrip(target)
+
+        # also verify re-archiving from a compressed archive back to uncompressed
+        from_gz = fromfile(self.temp_dir / "rearchived.sigmf.gz")
+        from_gz_target = self.temp_dir / "from_gz.sigmf"
+        from_gz.archive(name=from_gz_target, overwrite=True)
+        self.assert_collection_roundtrip(from_gz_target)

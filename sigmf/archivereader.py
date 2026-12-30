@@ -34,9 +34,11 @@ class SigMFArchiveReader:
     and buffer-based reading load data into memory.
 
     Archives containing a `.sigmf-collection` file and multiple Recordings
-    are loaded into memory as a collection: `collection` holds the
-    `SigMFCollection`, `sigmffiles` holds every Recording in stream order,
-    and `sigmffile` is the first Recording. An archive with multiple
+    are loaded as a collection: `collection` holds the `SigMFCollection`,
+    `sigmffiles` holds every Recording in stream order, and `sigmffile` is
+    the first Recording. For uncompressed tar collection archives opened by
+    path, each Recording's data is memory-mapped directly from the archive.
+    An archive with multiple
     Recordings but no collection file is rejected instead of silently
     pairing one Recording's metadata with another Recording's dataset.
 
@@ -81,8 +83,14 @@ class SigMFArchiveReader:
 
             member_names = self._list_zip_members(path) if compression == "zip" else self._list_tar_members(path)
             if self._is_collection_archive(member_names):
-                members = self._read_zip_members(path) if compression == "zip" else self._read_tar_members(path)
-                self._init_from_members(members, skip_checksum, map_readonly, autoscale)
+                if compression == "zip":
+                    members = self._read_zip_members(path)
+                    self._init_from_members(members, skip_checksum, map_readonly, autoscale)
+                elif compression is not None:
+                    members = self._read_tar_members(path)
+                    self._init_from_members(members, skip_checksum, map_readonly, autoscale)
+                else:
+                    self._init_from_tar_collection_memmap(path, skip_checksum, map_readonly, autoscale)
             elif compression == "zip":
                 json_contents, data_buffer, data_size_bytes = self._read_zip(path)
                 self._init_from_buffer(
@@ -208,6 +216,8 @@ class SigMFArchiveReader:
             )
         collection_metadata = json.loads(members[collection_names[0]])
         collection = SigMFCollection(metadata=collection_metadata, base_path="", skip_checksums=True)
+        collection._archive_meta_bytes = {}
+        collection._archive_data_sources = {}
         collection.validate()
         stream_names = collection.get_stream_names()
         if not stream_names:
@@ -256,12 +266,115 @@ class SigMFArchiveReader:
                 size_bytes=size_bytes,
                 map_readonly=map_readonly,
             )
+            collection._archive_meta_bytes[stream_name] = meta_bytes
             collection._archive_streams[stream_name] = sigmffile
             sigmffiles.append(sigmffile)
 
         unreferenced = sorted(set(meta_names) - referenced_meta)
         if unreferenced:
             raise SigMFFileError(f"Archive contains Recordings not referenced by its collection: {unreferenced}")
+
+        collection.metafiles = [name + SIGMF_METADATA_EXT for name in stream_names]
+        self.collection = collection
+        self.sigmffiles = sigmffiles
+        self.sigmffile = sigmffiles[0]
+        self.ndim = self.sigmffile.ndim
+        self.shape = self.sigmffile.shape
+
+    def _init_from_tar_collection_memmap(self, path, skip_checksum, map_readonly, autoscale):
+        """Initialize a collection archive from an uncompressed tar using memmap."""
+        with tarfile.open(path) as tar_obj:
+            member_info = {m.name: m for m in tar_obj.getmembers() if m.isfile()}
+            collection_names = [name for name in member_info if name.endswith(SIGMF_COLLECTION_EXT)]
+            meta_names = [name for name in member_info if name.endswith(SIGMF_METADATA_EXT)]
+            if not collection_names:
+                raise SigMFFileError(
+                    f"Archive contains {len(meta_names)} Recordings but no .sigmf-collection file; "
+                    "refusing to guess which metadata belongs to which dataset. "
+                    "Add a collection file (for example with SigMFCollection.archive) to archive "
+                    "multiple Recordings together."
+                )
+            with tar_obj.extractfile(member_info[collection_names[0]]) as fid:
+                collection_metadata = json.loads(fid.read())
+            collection = SigMFCollection(metadata=collection_metadata, base_path="", skip_checksums=True)
+            collection._archive_meta_bytes = {}
+            collection._archive_data_sources = {}
+            collection.validate()
+            stream_names = collection.get_stream_names()
+            if not stream_names:
+                raise SigMFFileError("Collection in archive contains no streams.")
+            if len(set(stream_names)) != len(stream_names):
+                raise SigMFFileError(f"Collection in archive contains duplicate stream names: {stream_names}")
+            streams = collection.get_collection_field(keys.STREAMS_KEY, [])
+
+            entries = []
+            referenced_meta = set()
+            for stream in streams:
+                stream_name = stream.get("name")
+                if not stream_name:
+                    raise SigMFFileError(f"Collection stream without a name: {stream}")
+                meta_member = self._find_member(member_info, stream_name + SIGMF_METADATA_EXT)
+                if meta_member is None:
+                    raise SigMFFileError(f"Collection stream {stream_name!r} has no metadata file in archive.")
+                referenced_meta.add(meta_member)
+                with tar_obj.extractfile(member_info[meta_member]) as fid:
+                    meta_bytes = fid.read()
+                expected_hash = stream.get("hash")
+                if not skip_checksum and expected_hash:
+                    actual_hash = calculate_sha512(fileobj=io.BytesIO(meta_bytes))
+                    if actual_hash != expected_hash:
+                        raise SigMFFileError(
+                            f"Calculated file hash for {meta_member} does not match collection metadata."
+                        )
+                metadata = json.loads(meta_bytes)
+                sigmffile = SigMFFile(metadata=metadata, autoscale=autoscale)
+                sigmffile.validate()
+                dataset_fn = sigmffile.get_global_field(keys.DATASET_KEY)
+                meta_path = PurePosixPath(meta_member)
+                if dataset_fn:
+                    data_member = (meta_path.parent / dataset_fn).as_posix()
+                    if data_member not in member_info:
+                        data_member = self._find_member(member_info, dataset_fn)
+                else:
+                    data_member = (
+                        meta_path.parent / (meta_path.name[: -len(SIGMF_METADATA_EXT)] + SIGMF_DATASET_EXT)
+                    ).as_posix()
+                if data_member is None or data_member not in member_info:
+                    raise SigMFFileError(f"Collection stream {stream_name!r} has no dataset file in archive.")
+                data_info = member_info[data_member]
+                entries.append((stream_name, meta_bytes, sigmffile, dataset_fn, data_info.offset_data, data_info.size))
+
+            unreferenced = sorted(set(meta_names) - referenced_meta)
+            if unreferenced:
+                raise SigMFFileError(f"Archive contains Recordings not referenced by its collection: {unreferenced}")
+
+        sigmffiles = []
+        for stream_name, meta_bytes, sigmffile, dataset_fn, data_offset, data_size_bytes in entries:
+            if not skip_checksum:
+                data_hash = calculate_sha512(filename=path, offset=data_offset, size=data_size_bytes)
+                old_hash = sigmffile.get_global_field(keys.SHA512_KEY)
+                if old_hash is not None and old_hash != data_hash:
+                    raise SigMFFileError("Calculated file hash does not match associated metadata.")
+                sigmffile.set_global_field(keys.SHA512_KEY, data_hash)
+            offset, size_bytes = self._ncd_byte_bounds_for(sigmffile, data_size_bytes)
+            sigmffile.set_data_file(
+                data_file=path,
+                skip_checksum=True,
+                offset=data_offset + offset,
+                size_bytes=size_bytes,
+                map_readonly=map_readonly,
+            )
+            # set_data_file sets DATASET_KEY for non-.sigmf-data files (e.g. .sigmf),
+            # so preserve the original NCD filename or clear it
+            if dataset_fn:
+                sigmffile.set_global_field(keys.DATASET_KEY, dataset_fn)
+            elif keys.DATASET_KEY in sigmffile.get_global_info():
+                del sigmffile._metadata[SigMFFile.GLOBAL_KEY][keys.DATASET_KEY]
+
+            collection._archive_meta_bytes[stream_name] = meta_bytes
+            collection._archive_data_sources[stream_name] = (path, data_offset, data_size_bytes)
+            collection._archive_streams[stream_name] = sigmffile
+            sigmffiles.append(sigmffile)
 
         collection.metafiles = [name + SIGMF_METADATA_EXT for name in stream_names]
         self.collection = collection
@@ -441,10 +554,16 @@ class SigMFArchiveReader:
         self.shape = self.sigmffile.shape
 
     def __len__(self):
+        if self.collection is not None:
+            return len(self.sigmffiles)
         return self.sigmffile.__len__()
 
     def __iter__(self):
+        if self.collection is not None:
+            return iter(self.sigmffiles)
         return self.sigmffile.__iter__()
 
     def __getitem__(self, sli):
+        if self.collection is not None:
+            return self.sigmffiles[sli]
         return self.sigmffile.__getitem__(sli)

@@ -312,15 +312,18 @@ class SigMFCollectionArchive(SigMFArchive):
         - channel-1.sigmf-meta
         - channel-1.sigmf-data
 
-    Recording metadata and dataset files are copied verbatim, so the
-    SHA512 hashes in ``core:streams`` remain valid inside the archive.
-    Non-conforming datasets referenced by ``core:dataset`` are included
-    under their original filename, next to their metadata file.
+    Recording metadata and dataset files are written directly into the archive
+    without copying through a temporary directory, so the SHA512 hashes in
+    ``core:streams`` remain valid inside the archive. Non-conforming datasets
+    referenced by ``core:dataset`` are included under their original filename,
+    next to their metadata file. Collections loaded from an archive can also
+    be re-archived without requiring the original source files on disk.
 
     Parameters
     ----------
     collection : SigMFCollection
-        A collection whose streams exist below ``collection.base_path``.
+        A collection whose streams exist below ``collection.base_path`` or
+        were loaded from a SigMF archive.
     name : PathLike | str | bytes, optional
         Path to archive file to create. See `SigMFArchive` for the
         recognized extensions and compression handling.
@@ -347,7 +350,6 @@ class SigMFCollectionArchive(SigMFArchive):
         members = self._collect_members()
         self.path, arcname, fileobj, compression = self._resolve(name, fileobj, compression, overwrite)
 
-        tmpdir = Path(tempfile.mkdtemp())
         try:
             # the collection file must live in the top-level directory
             if not arcname or Path(arcname).name != arcname:
@@ -355,34 +357,67 @@ class SigMFCollectionArchive(SigMFArchive):
             collection_member = _validate_member_name(arcname + SIGMF_COLLECTION_EXT)
             if collection_member in members:
                 raise SigMFFileError(f"Collection file {collection_member!r} collides with a Recording file.")
-            collection_path = tmpdir / collection_member
-            with open(collection_path, "w") as handle:
-                self.collection.dump(handle)
-                handle.write("\n")
-            staged = [(collection_path, collection_member)]
-            for member_name, source_path in members.items():
-                staged_path = tmpdir / member_name
-                staged_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy(source_path, staged_path)
-                staged.append((staged_path, member_name))
+            buf = io.StringIO()
+            self.collection.dump(buf)
+            buf.write("\n")
+            collection_bytes = buf.getvalue().encode("utf-8")
 
             if compression == "zip":
                 with zipfile.ZipFile(fileobj, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    for staged_path, member_name in staged:
-                        zf.write(staged_path, arcname=member_name)
+                    self._write_zip_member(zf, collection_member, collection_bytes)
+                    for member_name, source in members.items():
+                        self._write_zip_member(zf, member_name, source)
             else:
                 mode = "w" if compression is None else f"w:{compression}"
                 with tarfile.open(mode=mode, fileobj=fileobj, format=tarfile.PAX_FORMAT) as tar:
-                    for staged_path, member_name in staged:
-                        tar.add(staged_path, arcname=member_name, filter=self.chmod)
+                    self._write_tar_member(tar, collection_member, collection_bytes)
+                    for member_name, source in members.items():
+                        self._write_tar_member(tar, member_name, source)
         finally:
             if not is_buffer:
                 fileobj.close()
-            shutil.rmtree(tmpdir)
+
+    def _write_tar_member(self, tar, member_name, source):
+        """Write a file path, raw bytes, or (path, offset, size) slice directly into a tar archive."""
+        if isinstance(source, Path):
+            tar.add(source, arcname=member_name, filter=self.chmod)
+        elif isinstance(source, (bytes, bytearray, memoryview)):
+            info = tarfile.TarInfo(name=member_name)
+            info.size = len(source)
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(source))
+        else:
+            src_path, offset, size = source
+            info = tarfile.TarInfo(name=member_name)
+            info.size = size
+            info.mode = 0o644
+            with open(src_path, "rb") as src:
+                src.seek(offset)
+                tar.addfile(info, src)
+
+    @staticmethod
+    def _write_zip_member(zf, member_name, source):
+        """Write a file path, raw bytes, or (path, offset, size) slice directly into a zip archive."""
+        if isinstance(source, Path):
+            zf.write(source, arcname=member_name)
+        elif isinstance(source, (bytes, bytearray, memoryview)):
+            zf.writestr(member_name, source)
+        else:
+            src_path, offset, size = source
+            with zf.open(member_name, mode="w") as dst, open(src_path, "rb") as src:
+                src.seek(offset)
+                remaining = size
+                while remaining > 0:
+                    chunk = src.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise SigMFFileError(f"Unexpected end of file while reading {src_path}")
+                    dst.write(chunk)
+                    remaining -= len(chunk)
 
     def _collect_members(self):
-        """Validate the collection and map archive member names to source paths."""
+        """Validate the collection and map archive member names to source paths or archive data."""
         # local import to avoid a circular import at module load time
+        from .hashing import calculate_sha512
         from .sigmffile import SigMFFile
 
         stream_names = self.collection.get_stream_names()
@@ -391,20 +426,40 @@ class SigMFCollectionArchive(SigMFArchive):
         if len(set(stream_names)) != len(stream_names):
             raise SigMFFileError(f"SigMFCollection contains duplicate stream names: {stream_names}")
         self.collection.validate()
-        # the hashes recorded in core:streams must match the metadata files
-        # that are about to be copied into the archive
-        self.collection.verify_stream_hashes()
+
+        archive_streams = getattr(self.collection, "_archive_streams", {})
+        archive_meta_bytes = getattr(self.collection, "_archive_meta_bytes", {})
+        archive_data_sources = getattr(self.collection, "_archive_data_sources", {})
+        streams_by_name = {s.get("name"): s for s in self.collection.get_collection_field(keys.STREAMS_KEY, [])}
+
+        # Verify hashes for disk-backed streams up front.
+        if any(name not in archive_streams for name in stream_names):
+            self.collection.verify_stream_hashes()
 
         base_path = Path(self.collection.base_path)
         members = {}
         for stream_name in stream_names:
             _validate_member_name(stream_name)
             meta_member = _validate_member_name(stream_name + SIGMF_METADATA_EXT)
-            meta_path = base_path / meta_member
-            if not meta_path.is_file():
-                raise SigMFFileError(f"Collection stream metadata file does not exist: {meta_path}")
-            with open(meta_path, "rb") as handle:
-                metadata = json.load(handle)
+            if stream_name in archive_streams:
+                meta_bytes = archive_meta_bytes.get(stream_name)
+                if meta_bytes is None:
+                    raise SigMFFileError(f"Collection stream {stream_name!r} is missing archived metadata.")
+                expected_hash = streams_by_name[stream_name].get("hash")
+                if expected_hash and calculate_sha512(fileobj=io.BytesIO(meta_bytes)) != expected_hash:
+                    raise SigMFFileError(
+                        f"Calculated file hash for {meta_member} does not match collection metadata."
+                    )
+                metadata = json.loads(meta_bytes)
+                meta_source = meta_bytes
+            else:
+                meta_path = base_path / meta_member
+                if not meta_path.is_file():
+                    raise SigMFFileError(f"Collection stream metadata file does not exist: {meta_path}")
+                with open(meta_path, "rb") as handle:
+                    metadata = json.load(handle)
+                meta_source = meta_path
+
             # schema-validate each Recording exactly as single archiving does
             SigMFFile(metadata=metadata).validate()
             global_info = metadata.get(SigMFFile.GLOBAL_KEY, {})
@@ -422,11 +477,26 @@ class SigMFCollectionArchive(SigMFArchive):
                     )
                 parent = PurePosixPath(stream_name).parent
                 data_member = _validate_member_name((parent / dataset_fn).as_posix())
-            data_path = base_path / data_member
-            if not data_path.is_file():
-                raise SigMFFileError(f"Collection stream dataset file does not exist: {data_path}")
-            for member_name, source_path in ((meta_member, meta_path), (data_member, data_path)):
+
+            if stream_name in archive_streams:
+                if stream_name in archive_data_sources:
+                    data_source = archive_data_sources[stream_name]
+                else:
+                    sigmffile = archive_streams[stream_name]
+                    if sigmffile.data_buffer is not None:
+                        data_source = sigmffile.data_buffer.getbuffer()
+                    elif sigmffile.data_file is not None and Path(sigmffile.data_file).is_file():
+                        data_source = Path(sigmffile.data_file)
+                    else:
+                        raise SigMFFileError(f"Collection stream {stream_name!r} has no archived dataset.")
+            else:
+                data_path = base_path / data_member
+                if not data_path.is_file():
+                    raise SigMFFileError(f"Collection stream dataset file does not exist: {data_path}")
+                data_source = data_path
+
+            for member_name, source in ((meta_member, meta_source), (data_member, data_source)):
                 if member_name in members:
                     raise SigMFFileError(f"Duplicate file in SigMFCollection archive: {member_name!r}")
-                members[member_name] = source_path
+                members[member_name] = source
         return members
