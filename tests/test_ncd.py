@@ -169,6 +169,27 @@ class TestHeaderFooter(unittest.TestCase):
         loopback = fromfile(archive_path)
         np.testing.assert_array_equal(self.samples, loopback.read_samples())
 
+    def test_read_capture(self) -> None:
+        """captures of an NCD start after the header, in every way to open it"""
+        split = len(self.samples) // 3
+        for header_bytes, trailing_bytes in ((44, 0), (44, 10), (512, 3)):
+            ncd = self._make_ncd(header_bytes, trailing_bytes)
+            ncd.add_capture(split)
+            recordings = {"object": ncd}
+            for ext in (".sigmf-meta", ".sigmf", ".sigmf.zip"):
+                path = Path(ncd.data_file).with_name(f"ncd{ext}")
+                ncd.tofile(path)
+                recordings[ext] = fromfile(path)
+            split_byte = header_bytes + split * self.samples.itemsize
+            for name, meta in recordings.items():
+                with self.subTest(source=name, header_bytes=header_bytes, trailing_bytes=trailing_bytes):
+                    self.assertEqual((header_bytes, split_byte), meta.get_capture_byte_boundaries(0))
+                    self.assertEqual(
+                        (split_byte, header_bytes + self.samples.nbytes), meta.get_capture_byte_boundaries(1)
+                    )
+                    np.testing.assert_array_equal(self.samples[:split], meta.read_samples_in_capture(0))
+                    np.testing.assert_array_equal(self.samples[split:], meta.read_samples_in_capture(1))
+
     def test_oversized_trailing_bytes(self) -> None:
         """metadata that skips more bytes than the dataset holds must raise"""
         ncd_path = self.temp_dir / "dat.bin"

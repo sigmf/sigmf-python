@@ -239,6 +239,7 @@ class SigMFFile(SigMFMetafile):
         self.data_buffer = None
         self.sample_count = 0
         self._memmap = None
+        self._container_offset = 0  # start of the dataset within `data_file`, non-zero inside of an archive
         self.is_complex_data = False  # numpy.iscomplexobj(self._memmap) is not adequate for fixed-point complex case
         self.autoscale = autoscale
 
@@ -448,6 +449,16 @@ class SigMFFile(SigMFMetafile):
 
         return 0
 
+    def _get_skipped_header_bytes(self):
+        """
+        Return how many `core:header_bytes` of the first capture `data_offset` already skips.
+
+        This is all of them for NCDs that reference a non-SigMF file, otherwise zero.
+        """
+        captures = self.get_captures()
+        header_bytes = captures[0].get(keys.HEADER_BYTES_KEY, 0) if captures else 0
+        return header_bytes if self.data_offset - self._container_offset >= header_bytes else 0
+
     def get_schema(self):
         """
         Return a schema object valid for the current metadata
@@ -606,14 +617,12 @@ class SigMFFile(SigMFMetafile):
         end_byte = start_byte
         if index == len(self.get_captures()) - 1:  # last captures...data is the rest of the file
             if self.data_size_bytes is not None:
-                file_size = self.data_size_bytes
-            elif self.data_file is not None:
-                file_size = self.data_file.stat().st_size
-            elif self.data_buffer is not None:
-                file_size = len(self.data_buffer.getbuffer())
+                # excludes trailing bytes and the header bytes skipped by data_offset
+                end_byte = self._get_skipped_header_bytes() + self.data_size_bytes
+            elif self.data_file is not None or self.data_buffer is not None:
+                end_byte = self._get_total_byte_count() - self.get_global_field(keys.TRAILING_BYTES_KEY, 0)
             else:
                 raise SigMFFileError("Neither data_file nor data_buffer is available")
-            end_byte = file_size - self.get_global_field(keys.TRAILING_BYTES_KEY, 0)
         else:
             end_byte += (
                 (self.get_capture_start(index + 1) - self.get_capture_start(index))
@@ -976,7 +985,9 @@ class SigMFFile(SigMFMetafile):
                 "an integer number of samples across channels. It may be invalid."
             )
 
-        return self._read_datafile(cb[0], (cb[1] - cb[0]) // self.get_sample_size())
+        # byte boundaries count from the start of the dataset, but reads start at data_offset
+        first_byte = cb[0] - self._get_skipped_header_bytes()
+        return self._read_datafile(first_byte, (cb[1] - cb[0]) // self.get_sample_size())
 
     def read_samples(self, start_index=0, count=-1):
         """

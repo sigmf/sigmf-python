@@ -203,14 +203,16 @@ class TestCaptures(unittest.TestCase):
 
     def test_capture_byte_boundaries(self) -> None:
         """capture byte boundaries from pairs & archives"""
-        # get a meta pair and archive
-        meta = self.prepare(TEST_U8_DATA3, TEST_U8_META3, np.uint8)
-        arc_path = self.temp_dir / "arc.sigmf"
-        meta.tofile(arc_path)
-        arc = sigmf.fromfile(arc_path)
-        for bdx in range(3):
-            self.assertEqual(meta.get_capture_byte_boundaries(bdx), arc.get_capture_byte_boundaries(bdx))
-            self.assertTrue(np.array_equal(meta.read_samples_in_capture(bdx), arc.read_samples_in_capture(bdx)))
+        # without and with trailing bytes
+        for idx, (data, metadata) in enumerate([(TEST_U8_DATA3, TEST_U8_META3), (TEST_U8_DATA1, TEST_U8_META1)]):
+            # get a meta pair and archive
+            meta = self.prepare(data, metadata, np.uint8)
+            arc_path = self.temp_dir / f"arc{idx}.sigmf"
+            meta.tofile(arc_path)
+            arc = sigmf.fromfile(arc_path)
+            for bdx in range(len(meta.get_captures())):
+                self.assertEqual(meta.get_capture_byte_boundaries(bdx), arc.get_capture_byte_boundaries(bdx))
+                self.assertTrue(np.array_equal(meta.read_samples_in_capture(bdx), arc.read_samples_in_capture(bdx)))
 
     def test_add_capture(self):
         """test basic capture addition"""
