@@ -203,7 +203,7 @@ class SigMFArchive:
     def _validate(self):
         self.sigmffile.validate()
 
-    def _resolve(self, name, fileobj, compression, overwrite=False):
+    def _resolve(self, name, fileobj, compression, overwrite=False, protected_paths=()):
         """
         Resolve both (name, fileobj) into (path, arcname, fileobj, compression) given either or both.
 
@@ -279,6 +279,10 @@ class SigMFArchive:
             if not overwrite and path.exists():
                 raise SigMFFileExistsError(path, "Archive file")
 
+            # Do not truncate any file supplying bytes to this archive.
+            if path.exists() and any(path.samefile(source) for source in protected_paths if source.exists()):
+                raise SigMFFileError(f"Cannot archive over a source file: {path}")
+
             try:
                 fileobj = open(path, "wb")
             except (OSError, IOError) as exc:
@@ -348,7 +352,14 @@ class SigMFCollectionArchive(SigMFArchive):
         # validate everything before opening (and possibly truncating) the
         # output, so a bad collection cannot clobber an existing archive
         members = self._collect_members()
-        self.path, arcname, fileobj, compression = self._resolve(name, fileobj, compression, overwrite)
+        protected = [
+            source if isinstance(source, Path) else source[0]
+            for source in members.values()
+            if isinstance(source, (Path, tuple))
+        ]
+        self.path, arcname, fileobj, compression = self._resolve(
+            name, fileobj, compression, overwrite, protected_paths=protected
+        )
 
         try:
             # the collection file must live in the top-level directory
@@ -380,7 +391,13 @@ class SigMFCollectionArchive(SigMFArchive):
     def _write_tar_member(self, tar, member_name, source):
         """Write a file path, raw bytes, or (path, offset, size) slice directly into a tar archive."""
         if isinstance(source, Path):
-            tar.add(source, arcname=member_name, filter=self.chmod)
+            # Stream regular file contents, even when the loose dataset is a symlink.
+            # The former staging copy also followed symlinks.
+            info = tarfile.TarInfo(name=member_name)
+            info.size = source.stat().st_size
+            info.mode = 0o644
+            with source.open("rb") as src:
+                tar.addfile(info, src)
         elif isinstance(source, (bytes, bytearray, memoryview)):
             info = tarfile.TarInfo(name=member_name)
             info.size = len(source)
@@ -404,7 +421,10 @@ class SigMFCollectionArchive(SigMFArchive):
             zf.writestr(member_name, source)
         else:
             src_path, offset, size = source
-            with zf.open(member_name, mode="w") as dst, open(src_path, "rb") as src:
+            with (
+                zf.open(member_name, mode="w", force_zip64=size >= zipfile.ZIP64_LIMIT) as dst,
+                open(src_path, "rb") as src,
+            ):
                 src.seek(offset)
                 remaining = size
                 while remaining > 0:
@@ -447,9 +467,7 @@ class SigMFCollectionArchive(SigMFArchive):
                     raise SigMFFileError(f"Collection stream {stream_name!r} is missing archived metadata.")
                 expected_hash = streams_by_name[stream_name].get("hash")
                 if expected_hash and calculate_sha512(fileobj=io.BytesIO(meta_bytes)) != expected_hash:
-                    raise SigMFFileError(
-                        f"Calculated file hash for {meta_member} does not match collection metadata."
-                    )
+                    raise SigMFFileError(f"Calculated file hash for {meta_member} does not match collection metadata.")
                 metadata = json.loads(meta_bytes)
                 meta_source = meta_bytes
             else:

@@ -472,9 +472,10 @@ class TestCollectionArchive(unittest.TestCase):
 
         for ext in ["sigmf", "sigmf.zip"]:
             archive_path = self.temp_dir / f"direct.{ext}"
-            with mock.patch("sigmf.archive.tempfile.mkdtemp") as mock_mkdtemp, mock.patch(
-                "sigmf.archive.shutil.copy"
-            ) as mock_copy:
+            with (
+                mock.patch("sigmf.archive.tempfile.mkdtemp") as mock_mkdtemp,
+                mock.patch("sigmf.archive.shutil.copy") as mock_copy,
+            ):
                 self.collection.archive(name=archive_path, overwrite=True)
                 mock_mkdtemp.assert_not_called()
                 mock_copy.assert_not_called()
@@ -505,6 +506,14 @@ class TestCollectionArchive(unittest.TestCase):
             self.assertIs(reader[idx], reader.collection.get_SigMFFile(stream_name=expected_name))
             np.testing.assert_array_equal(expected_samples, reader[idx][:])
         self.assertEqual(reader[:], items)
+        public = fromfile(archive_path)
+        public_items = list(public)
+        self.assertEqual(len(public), 2)
+        self.assertEqual(public[:], public_items)
+        self.assertIs(public[0], public_items[0])
+        self.assertIs(public[-1], public_items[-1])
+        with self.assertRaises(IndexError):
+            _ = public[2]
 
         # single recording archive keeps sample-level behavior
         single_archive = self.temp_dir / "single.sigmf"
@@ -534,3 +543,85 @@ class TestCollectionArchive(unittest.TestCase):
         from_gz_target = self.temp_dir / "from_gz.sigmf"
         from_gz.archive(name=from_gz_target, overwrite=True)
         self.assert_collection_roundtrip(from_gz_target)
+
+    def test_collection_archive_rejects_overwrite_of_source(self):
+        """Rearchiving must not truncate the source while its recordings are mapped."""
+        source = self.temp_dir / "source.sigmf"
+        self.collection.archive(source)
+        expected = source.read_bytes()
+        loaded = fromfile(source)
+        with self.assertRaises(error.SigMFFileError):
+            loaded.archive(source, overwrite=True)
+        self.assertEqual(source.read_bytes(), expected)
+        self.assert_collection_roundtrip(source)
+
+    def test_collection_archive_streams_symlink_contents(self):
+        """Direct writing preserves the former staging copy's symlink behavior."""
+        dataset = self.temp_dir / "channel-0.sigmf-data"
+        target = self.temp_dir / "actual.raw"
+        dataset.rename(target)
+        try:
+            dataset.symlink_to(target)
+        except OSError:
+            self.skipTest("Symlinks unavailable")
+        archive = self.temp_dir / "symlink.sigmf"
+        self.collection.archive(archive)
+        with tarfile.open(archive) as tar:
+            self.assertTrue(tar.getmember(dataset.name).isfile())
+        self.assert_collection_roundtrip(archive)
+
+    def test_collection_ncd_preserves_sample_bounds_and_raw_bytes(self):
+        """Memmap sample bounds exclude NCD header/trailer, but rearchiving includes them."""
+        import sigmf
+
+        samples = self.data["channel-0"]
+        data = self.temp_dir / "raw.bin"
+        header, trailer = b"header!", b"trailer!"
+        original = header + samples.tobytes() + trailer
+        data.write_bytes(original)
+        meta = SigMFFile(global_info={
+            sigmf.DATATYPE_KEY: "rf32_le",
+            sigmf.NUM_CHANNELS_KEY: 1,
+            sigmf.TRAILING_BYTES_KEY: len(trailer),
+            sigmf.DATASET_KEY: data.name,
+        })
+        meta.add_capture(0, metadata={sigmf.HEADER_BYTES_KEY: len(header)})
+        meta.set_data_file(data_file=data, offset=len(header))
+        meta.tofile(self.temp_dir / "raw.sigmf-meta")
+        collection = SigMFCollection(
+            metafiles=["raw.sigmf-meta", "channel-1.sigmf-meta"], base_path=self.temp_dir
+        )
+        src = self.temp_dir / "ncd.sigmf"
+        collection.archive(src)
+        meta = None
+        data.unlink()
+        (self.temp_dir / "raw.sigmf-meta").unlink()
+        with tarfile.open(src) as tar:
+            offset = tar.getmember("raw.bin").offset_data
+        loaded = fromfile(src)
+        stream = loaded[0]
+        self.assertIsInstance(stream._memmap, np.memmap)
+        self.assertEqual(stream._memmap.offset, offset + len(header))
+        self.assertEqual(stream._memmap.nbytes, samples.nbytes)
+        np.testing.assert_array_equal(stream[:], samples)
+        dst = self.temp_dir / "ncd.sigmf.gz"
+        loaded.archive(dst)
+        with tarfile.open(dst) as tar:
+            self.assertEqual(tar.extractfile("raw.bin").read(), original)
+        np.testing.assert_array_equal(fromfile(dst)[0][:], samples)
+
+    def test_collection_rearchive_zip64_slice(self):
+        """A streamed member above the Zip64 limit must select Zip64 before writing."""
+        import zipfile
+        from unittest import mock
+
+        src = self.temp_dir / "zip64.sigmf"
+        self.collection.archive(src)
+        loaded = fromfile(src)
+        dst = self.temp_dir / "zip64.sigmf.zip"
+        # Reduce the limit rather than allocating a multi-gigabyte fixture.
+        with mock.patch("zipfile.ZIP64_LIMIT", 64):
+            loaded.archive(dst)
+        with zipfile.ZipFile(dst) as archive:
+            self.assertEqual(archive.read("channel-0.sigmf-data"), self.data["channel-0"].tobytes())
+        self.assert_collection_roundtrip(dst)

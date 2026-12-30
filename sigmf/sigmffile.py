@@ -1131,6 +1131,17 @@ class SigMFCollection(SigMFMetafile):
         """
         return len(self.get_stream_names())
 
+    def __iter__(self):
+        """Iterate over Recordings in collection stream order."""
+        return (self.get_SigMFFile(stream_name=name) for name in self.get_stream_names())
+
+    def __getitem__(self, index):
+        """Return a Recording by index, or a list of Recordings for a slice."""
+        names = self.get_stream_names()
+        if isinstance(index, slice):
+            return [self.get_SigMFFile(stream_name=name) for name in names[index]]
+        return self.get_SigMFFile(stream_name=names[index])
+
     def verify_stream_hashes(self) -> None:
         """
         Compares the stream hashes in the collection metadata to the metadata files.
