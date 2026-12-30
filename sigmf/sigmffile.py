@@ -596,7 +596,7 @@ class SigMFFile(SigMFMetafile):
             )
 
         start_byte = 0
-        prev_start_sample = 0
+        prev_start_sample = self.offset
         for ii, capture in enumerate(self.get_captures()):
             start_byte += capture.get(keys.HEADER_BYTES_KEY, 0)
             start_byte += (self.get_capture_start(ii) - prev_start_sample) * self.get_sample_size() * self.num_channels
