@@ -24,6 +24,7 @@ To get started, see :doc:`quickstart`.
 
    quickstart
    advanced
+   collections
    converters
    developers
 
